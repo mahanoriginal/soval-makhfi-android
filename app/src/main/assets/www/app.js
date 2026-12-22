@@ -920,6 +920,7 @@
     `;
 
     document.getElementById("btn-launch-host").onclick = async () => {
+     try {
       const name = document.getElementById("host-name").value.trim();
       if (!name) {
         showToast("لطفاً اول اسمت رو وارد کن.");
@@ -942,11 +943,15 @@
       state.net.baseUrl = "http://127.0.0.1:" + info.port;
       state.net.hostInfo = info;
 
-      for (const cq of state.customQuestions.concat(state.importedQuestions)) {
-        try {
-          await apiPost("/api/add_custom_question", { majority: cq.majority, imposter: cq.imposter });
-        } catch (_) {}
-      }
+      showToast("در حال راه‌اندازی سرور...");
+      // Sync in background: never let a slow question upload block entering the room.
+      (async () => {
+        for (const cq of state.customQuestions.concat(state.importedQuestions)) {
+          try {
+            await apiPost("/api/add_custom_question", { majority: cq.majority, imposter: cq.imposter });
+          } catch (_) {}
+        }
+      })();
 
       try {
         const res = await apiPost("/api/join", { name, isHost: true });
@@ -959,6 +964,9 @@
       } catch (e) {
         showToast("اتصال به سرور محلی برقرار نشد: " + e.message);
       }
+     } catch (e) {
+       showToast("خطا: " + (e && e.message ? e.message : e));
+     }
     };
   }
 
@@ -1032,11 +1040,19 @@
   }
 
   async function apiPost(path, body) {
-    const res = await fetch(state.net.baseUrl + path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json; charset=utf-8" },
-      body: JSON.stringify(body || {})
-    });
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    let res;
+    try {
+      res = await fetch(state.net.baseUrl + path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify(body || {}),
+        signal: ctrl.signal
+      });
+    } finally {
+      clearTimeout(timer);
+    }
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "خطای ارتباط");
     return data;
