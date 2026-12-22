@@ -99,8 +99,8 @@ class GameServer(
             return try {
                 corsResponse(handleApi(uri, method, session))
             } catch (e: Exception) {
-                val err = JSONObject().put("error", e.message ?: "خطای سرور محلی")
-                corsResponse(newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "application/json; charset=utf-8", err.toString()))
+                val errBytes = JSONObject().put("error", e.message ?: "خطای سرور محلی").toString().toByteArray(Charsets.UTF_8)
+                corsResponse(newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "application/json; charset=utf-8", errBytes.inputStream(), errBytes.size.toLong()))
             }
         }
 
@@ -143,18 +143,38 @@ class GameServer(
     }
 
     private fun readJsonBody(session: IHTTPSession): JSONObject {
-        val map = HashMap<String, String>()
-        session.parseBody(map)
-        val raw = map["postData"] ?: "{}"
+        val contentLength = session.headers["content-length"]?.toIntOrNull() ?: 0
+        if (contentLength <= 0) return JSONObject()
+        val buffer = ByteArray(contentLength)
+        var totalRead = 0
+        val input = session.inputStream
+        while (totalRead < contentLength) {
+            val read = input.read(buffer, totalRead, contentLength - totalRead)
+            if (read == -1) break
+            totalRead += read
+        }
+        val raw = String(buffer, 0, totalRead, Charsets.UTF_8).trim()
         return if (raw.isBlank()) JSONObject() else JSONObject(raw)
     }
 
     private fun jsonOk(obj: JSONObject): Response {
-        return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", obj.toString())
+        val bytes = obj.toString().toByteArray(Charsets.UTF_8)
+        return newFixedLengthResponse(
+            Response.Status.OK,
+            "application/json; charset=utf-8",
+            bytes.inputStream(),
+            bytes.size.toLong()
+        )
     }
 
     private fun jsonError(msg: String, status: Response.Status = Response.Status.BAD_REQUEST): Response {
-        return newFixedLengthResponse(status, "application/json; charset=utf-8", JSONObject().put("error", msg).toString())
+        val bytes = JSONObject().put("error", msg).toString().toByteArray(Charsets.UTF_8)
+        return newFixedLengthResponse(
+            status,
+            "application/json; charset=utf-8",
+            bytes.inputStream(),
+            bytes.size.toLong()
+        )
     }
 
     private fun handleApi(uri: String, method: Method, session: IHTTPSession): Response {
@@ -225,10 +245,14 @@ class GameServer(
                 }
             }
             uri == "/api/start" && method == Method.POST -> {
+                val body = readJsonBody(session)
+                val playerId = body.optString("playerId", "")
                 synchronized(lock) {
                     if (players.size < 3) return jsonError("برای شروع حداقل ۳ بازیکن لازم است!")
                     startNewRoundLocked()
-                    jsonOk(JSONObject().put("ok", true))
+                    val resp = JSONObject().put("ok", true)
+                    if (playerId.isNotEmpty()) resp.put("state", buildStateFor(playerId))
+                    jsonOk(resp)
                 }
             }
             uri == "/api/answer" && method == Method.POST -> {

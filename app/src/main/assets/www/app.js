@@ -900,12 +900,18 @@
   async function apiPost(path, body) {
     const res = await fetch(state.net.baseUrl + path, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json; charset=utf-8" },
       body: JSON.stringify(body || {})
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "خطای ارتباط");
     return data;
+  }
+
+  function stateFingerprint(st) {
+    if (!st) return "";
+    const copy = Object.assign({}, st, { serverNow: 0 });
+    return JSON.stringify(copy);
   }
 
   function startPolling() {
@@ -915,6 +921,8 @@
       try {
         const st = await apiGet(`/api/state?playerId=${encodeURIComponent(state.net.playerId)}`);
         const prev = state.net.serverState;
+        const prevFp = stateFingerprint(prev);
+        const nextFp = stateFingerprint(st);
         state.net.serverState = st;
 
         if (!st.isInRoom) {
@@ -925,24 +933,36 @@
           return;
         }
 
-        const activeTag = document.activeElement ? document.activeElement.id : "";
-        const phaseChanged = !prev || prev.phase !== st.phase || prev.roundNumber !== st.roundNumber;
+        const phaseChanged =
+          !prev ||
+          prev.phase !== st.phase ||
+          prev.roundNumber !== st.roundNumber ||
+          Boolean(prev.myAnswer) !== Boolean(st.myAnswer);
 
         if (phaseChanged) {
           state.net.draftAnswer = "";
           vibrate(20);
           render();
-        } else if (activeTag === "net-ans-input") {
+          return;
+        }
+
+        // If user is currently on the answering screen and hasn't submitted yet,
+        // NEVER wipe the form/textarea (keeps mobile keyboard open & question steady)
+        if (st.phase === "ANSWERING" && !st.myAnswer) {
           const prog = document.getElementById("net-ans-progress");
           if (prog) {
             const done = st.players.filter((p) => p.hasAnswered).length;
             prog.textContent = `${toFa(done)} از ${toFa(st.players.length)} ثبت شده`;
           }
-        } else {
+          return;
+        }
+
+        // Only re-render if something in the room state actually changed
+        if (prevFp !== nextFp) {
           render();
         }
       } catch (_) {}
-    }, 1100);
+    }, 1000);
   }
 
   function stopPolling() {
@@ -1080,7 +1100,12 @@
     if (startBtn) {
       startBtn.onclick = async () => {
         try {
-          await apiPost("/api/start", {});
+          const res = await apiPost("/api/start", { playerId: state.net.playerId });
+          if (res.state) {
+            state.net.serverState = res.state;
+            state.net.draftAnswer = "";
+            render();
+          }
           vibrate(25);
         } catch (e) {
           showToast(e.message);
@@ -1303,7 +1328,18 @@
     const lobbyBtn = document.getElementById("btn-net-lobby");
     const nextBtn = document.getElementById("btn-net-next");
     if (lobbyBtn) lobbyBtn.onclick = () => apiPost("/api/back_to_lobby", {});
-    if (nextBtn) nextBtn.onclick = () => apiPost("/api/start", {});
+    if (nextBtn) nextBtn.onclick = async () => {
+      try {
+        const res = await apiPost("/api/start", { playerId: state.net.playerId });
+        if (res.state) {
+          state.net.serverState = res.state;
+          state.net.draftAnswer = "";
+          render();
+        }
+      } catch (e) {
+        showToast(e.message);
+      }
+    };
   }
 
   // Boot
