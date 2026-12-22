@@ -26,6 +26,7 @@
     view: isBrowserGuest ? "guest_join" : "home",
     questions: [],
     customQuestions: loadLocal("sm_fa_custom_questions", []),
+    importedQuestions: loadLocal("sm_fa_imported_questions", []),
     usedIds: new Set(),
 
     pnp: {
@@ -137,7 +138,101 @@
   }
 
   function getAllQuestions() {
-    return state.questions.concat(state.customQuestions);
+    return state.questions.concat(state.customQuestions, state.importedQuestions);
+  }
+
+  // ---------- AI import / export ----------
+  function normalizeFa(str) {
+    return String(str == null ? "" : str)
+      .replace(/ي/g, "ی").replace(/ك/g, "ک").replace(/ة/g, "ه")
+      .replace(/[\u200c\u200d\u0640]/g, "")
+      .replace(/[ً-ٰٟ]/g, "")
+      .replace(/[0-9]/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[d])
+      .replace(/[^\p{L}\p{N}]+/gu, "")
+      .toLowerCase();
+  }
+  function pairKey(q) { return normalizeFa(q.majority) + "|" + normalizeFa(q.imposter); }
+
+  async function copyText(text, okMsg) {
+    try {
+      if (hasAndroidBridge && window.AndroidBridge.copyToClipboard) {
+        window.AndroidBridge.copyToClipboard(text); showToast(okMsg); return true;
+      }
+    } catch (_) {}
+    try { await navigator.clipboard.writeText(text); showToast(okMsg); return true; } catch (_) {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select();
+      const ok = document.execCommand("copy"); ta.remove();
+      if (ok) { showToast(okMsg); return true; }
+    } catch (_) {}
+    showToast("کپی نشد؛ لطفاً دوباره تلاش کن.");
+    return false;
+  }
+
+  function importQuestionsFromText(text) {
+    let data;
+    try { data = JSON.parse(text); } catch (_) {
+      const m = text.match(/\[[\s\S]*\]/);
+      if (m) { try { data = JSON.parse(m[0]); } catch (_) {} }
+    }
+    const list = Array.isArray(data) ? data : (data && Array.isArray(data.questions) ? data.questions : null);
+    if (!list) { showToast("فایل معتبر نیست؛ باید JSON شامل آرایه سوال‌ها باشد."); return; }
+    const seenPairs = new Set(), seenMajority = new Set();
+    for (const q of getAllQuestions()) { seenPairs.add(pairKey(q)); seenMajority.add(normalizeFa(q.majority)); }
+    let added = 0, dup = 0, invalid = 0;
+    for (const item of list) {
+      if (!item || typeof item !== "object") { invalid++; continue; }
+      const majority = String(item.majority || item.main || "").trim();
+      const imposter = String(item.imposter || item.odd || "").trim();
+      if (!majority || !imposter) { invalid++; continue; }
+      const q = { majority, imposter };
+      if (seenPairs.has(pairKey(q)) || seenMajority.has(normalizeFa(majority))) { dup++; continue; }
+      seenPairs.add(pairKey(q)); seenMajority.add(normalizeFa(majority));
+      state.importedQuestions.push({
+        id: 20000 + Date.now() + added,
+        category: String(item.category || "سوالات شخصی").trim() || "سوالات شخصی",
+        majority, imposter
+      });
+      added++;
+    }
+    saveLocal("sm_fa_imported_questions", state.importedQuestions);
+    vibrate(20);
+    showToast(`${toFa(added)} سوال اضافه شد، ${toFa(dup)} تکراری رد شد، ${toFa(invalid)} نامعتبر بود.`);
+    render();
+  }
+
+  function exportQuestions() {
+    const data = getAllQuestions().map((q) => ({ category: q.category, majority: q.majority, imposter: q.imposter }));
+    const text = JSON.stringify(data, null, 2);
+    try {
+      const blob = new Blob([text], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "soval-makhfi-questions.json";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      showToast("فایل سوال‌ها دانلود شد.");
+      return;
+    } catch (_) {}
+    if (hasAndroidBridge && window.AndroidBridge.shareText) {
+      try { window.AndroidBridge.shareText(text); return; } catch (_) {}
+    }
+    copyText(text, "سوال‌ها کپی شدند؛ در یک فایل ذخیره‌شان کن.");
+  }
+
+  function buildAiPrompt() {
+    const existing = getAllQuestions().map((q) => q.majority);
+    return [
+      "برای بازی دورهمی «سوال مخفی» جفت‌سوال فارسی بساز.",
+      "قانون بازی: همه بازیکن‌ها یک «سوال اصلی» یکسان می‌بینند، ولی یک نفر (غریبه) یواشکی یک «سوال مخفی» متفاوت می‌بیند. جواب هر دو سوال باید هم‌جنس باشد (هر دو عدد، هر دو رنگ، هر دو اسم، هر دو غذا و...) تا جواب غریبه بین بقیه گم شود و لو نرود.",
+      "۵۰ جفت‌سوال جدید، خانوادگی و مناسب همه سنین، با موضوع‌های متنوع بساز. دسته‌بندی هر سوال را از این فهرست انتخاب کن: " + ALL_CATEGORIES.join("، ") + ".",
+      "خروجی فقط و فقط یک آرایه JSON باشد، بدون هیچ توضیح اضافه، دقیقاً با این قالب:",
+      '[{"category":"...","majority":"سوال اصلی؟","imposter":"سوال مخفی؟"}]',
+      "این سوال‌های اصلی از قبل در بازی هست؛ هیچ‌کدام را تکرار نکن و شبیه‌شان هم نساز:",
+      existing.map((q, i) => (i + 1) + ". " + q).join("\n")
+    ].join("\n\n");
   }
 
   window.handleAndroidBack = function () {
@@ -275,6 +370,20 @@
         <button class="btn btn-secondary" id="go-rules" type="button">📖 راهنمای بازی</button>
         <button class="btn btn-secondary" id="go-custom" type="button">✨ سوال شخصی</button>
       </div>
+
+      <div class="spacer-sm"></div>
+      <div class="card">
+        <div class="section-title">🤖 سوال‌های هوش مصنوعی</div>
+        <p class="muted">${toFa(state.questions.length)} سوال آماده + ${toFa(state.importedQuestions.length)} سوال واردشده (مجموع ${toFa(getAllQuestions().length)} جفت)</p>
+        <div class="btn-row">
+          <button class="btn btn-secondary" id="ai-import" type="button">📥 وارد کردن سوال</button>
+          <button class="btn btn-secondary" id="ai-export" type="button">📤 خروجی گرفتن</button>
+        </div>
+        <div class="spacer-sm"></div>
+        <button class="btn btn-primary" id="ai-prompt" type="button">🤖 کپی پرامپت هوش مصنوعی</button>
+        ${state.importedQuestions.length ? `<div class="spacer-sm"></div><button class="btn btn-danger" id="ai-clear" type="button">🗑 پاک کردن سوال‌های واردشده</button>` : ""}
+        <input type="file" id="ai-file" accept=".json,.txt,application/json,text/plain" class="hidden" />
+      </div>
     `;
 
     document.getElementById("go-pnp").onclick = () => { vibrate(15); state.view = "pnp_setup"; render(); };
@@ -282,6 +391,28 @@
     document.getElementById("go-join").onclick = () => { vibrate(15); state.view = "guest_join"; render(); };
     document.getElementById("go-rules").onclick = () => { state.view = "how_to_play"; render(); };
     document.getElementById("go-custom").onclick = () => { state.view = "custom_questions"; render(); };
+    const fileInput = document.getElementById("ai-file");
+    document.getElementById("ai-import").onclick = () => fileInput.click();
+    fileInput.onchange = () => {
+      const f = fileInput.files && fileInput.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => importQuestionsFromText(String(reader.result || ""));
+      reader.onerror = () => showToast("خواندن فایل نشد.");
+      reader.readAsText(f);
+      fileInput.value = "";
+    };
+    document.getElementById("ai-export").onclick = () => exportQuestions();
+    document.getElementById("ai-prompt").onclick = () =>
+      copyText(buildAiPrompt(), "پرامپت کپی شد؛ بده به هوش مصنوعی و خروجی‌اش را وارد کن.");
+    const clearBtn = document.getElementById("ai-clear");
+    if (clearBtn) clearBtn.onclick = () => {
+      if (!confirm("همه سوال‌های واردشده پاک شوند؟")) return;
+      state.importedQuestions = [];
+      saveLocal("sm_fa_imported_questions", state.importedQuestions);
+      showToast("سوال‌های واردشده پاک شدند.");
+      render();
+    };
   }
 
   function renderHowToPlay(root) {
@@ -362,8 +493,11 @@
   function renderPnpSetup(root) {
     const pnp = state.pnp;
     const availCats = ALL_CATEGORIES.filter(
-      (c) => c !== "سوالات شخصی" || state.customQuestions.length > 0
+      (c) => c !== "سوالات شخصی" || state.customQuestions.length > 0 || state.importedQuestions.length > 0
     );
+    for (const q of state.importedQuestions) {
+      if (q.category && !availCats.includes(q.category)) availCats.push(q.category);
+    }
 
     root.innerHTML = `
       <div class="card">
@@ -808,7 +942,7 @@
       state.net.baseUrl = "http://127.0.0.1:" + info.port;
       state.net.hostInfo = info;
 
-      for (const cq of state.customQuestions) {
+      for (const cq of state.customQuestions.concat(state.importedQuestions)) {
         try {
           await apiPost("/api/add_custom_question", { majority: cq.majority, imposter: cq.imposter });
         } catch (_) {}

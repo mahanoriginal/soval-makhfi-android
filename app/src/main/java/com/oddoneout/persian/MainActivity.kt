@@ -1,7 +1,13 @@
 package com.oddoneout.persian
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient.FileChooserParams
 import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
@@ -21,6 +27,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var gameServer: GameServer? = null
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private val serverPort = 8080
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -42,7 +49,29 @@ class MainActivity : AppCompatActivity() {
         settings.cacheMode = WebSettings.LOAD_NO_CACHE
 
         webView.webViewClient = WebViewClient()
-        webView.webChromeClient = WebChromeClient()
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                fileChooserCallback?.onReceiveValue(null)
+                fileChooserCallback = filePathCallback
+                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain"))
+                }
+                return try {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(Intent.createChooser(intent, "انتخاب فایل سوال‌ها"), 1001)
+                    true
+                } catch (_: Exception) {
+                    fileChooserCallback = null
+                    false
+                }
+            }
+        }
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -58,6 +87,16 @@ class MainActivity : AppCompatActivity() {
         })
 
         webView.loadUrl("file:///android_asset/www/index.html")
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 1001) {
+            val uri = if (resultCode == RESULT_OK) data?.data else null
+            fileChooserCallback?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
+            fileChooserCallback = null
+        }
     }
 
     override fun onDestroy() {
@@ -127,6 +166,25 @@ class MainActivity : AppCompatActivity() {
                 .put("qrSvg", qrSvg)
                 .put("serverRunning", gameServer != null)
                 .toString()
+        }
+
+        @JavascriptInterface
+        fun copyToClipboard(text: String) {
+            runOnUiThread {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("soval-makhfi", text))
+            }
+        }
+
+        @JavascriptInterface
+        fun shareText(text: String) {
+            runOnUiThread {
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+                startActivity(Intent.createChooser(intent, "اشتراک‌گذاری سوال‌ها"))
+            }
         }
 
         @JavascriptInterface
